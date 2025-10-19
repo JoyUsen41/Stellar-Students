@@ -18,11 +18,14 @@
 (define-constant ERR-ALREADY-A-STUDENT (err u409))
 (define-constant ERR-PRINCIPAL-IS-TEACHER (err u410))
 (define-constant ERR-PRINCIPAL-IS-STUDENT (err u411))
+(define-constant ERR-TASK-INACTIVE (err u500))
+(define-constant ERR-NON-TRANSFERABLE (err u501))
+(define-constant ERR-INVALID-PRINCIPAL (err u502))
 
 ;; --- Data Variables and Maps ---
 
 ;; The URI for the NFT metadata. Can be updated by the contract owner.
-(define-data-var metadata-uri (string-utf8 256) "https://example.com/stellar-students/{id}.json")
+(define-data-var metadata-uri (string-utf8 256) u"https://example.com/stellar-students/{id}.json")
 
 ;; A map to store authorized teacher principals.
 (define-map teachers principal bool)
@@ -40,8 +43,8 @@
   is-active: bool
 })
 
-;; A map to track student task completion. Key: (tuple student-principal task-id), Value: NFT ID.
-(define-map student-task-completions (tuple student principal, task-id uint) uint)
+;; A map to track student task completion. Key: tuple with space separator, Value: NFT ID.
+(define-map student-task-completions {student: principal, task-id: uint} uint)
 
 
 ;; --- NFT Definition ---
@@ -65,7 +68,7 @@
     (try! (nft-mint? stellar-student-achievement new-nft-id student))
     (var-set last-nft-id new-nft-id)
     (map-set student-task-completions {student: student, task-id: task-id} new-nft-id)
-    (print { message: "Minted achievement NFT", student: student, task-id: task-id, nft-id: new-nft-id })
+    (print {message: "Minted achievement NFT", student: student, task-id: task-id, nft-id: new-nft-id})
     (ok new-nft-id)
   )
 )
@@ -77,9 +80,11 @@
 (define-public (add-teacher (teacher-principal principal))
   (begin
     (asserts! (is-contract-owner) ERR-UNAUTHORIZED)
-    (asserts! (not (map-get? teachers teacher-principal)) ERR-ALREADY-A-TEACHER)
-    (asserts! (not (map-get? students teacher-principal)) ERR-PRINCIPAL-IS-STUDENT)
+    (asserts! (not (is-eq teacher-principal CONTRACT-OWNER)) ERR-INVALID-PRINCIPAL)
+    (asserts! (not (default-to false (map-get? teachers teacher-principal))) ERR-ALREADY-A-TEACHER)
+    (asserts! (not (default-to false (map-get? students teacher-principal))) ERR-PRINCIPAL-IS-STUDENT)
     (map-set teachers teacher-principal true)
+    (print {message: "Teacher added", teacher: teacher-principal})
     (ok true)
   )
 )
@@ -88,7 +93,9 @@
 (define-public (remove-teacher (teacher-principal principal))
   (begin
     (asserts! (is-contract-owner) ERR-UNAUTHORIZED)
+    (asserts! (default-to false (map-get? teachers teacher-principal)) ERR-NOT-TEACHER)
     (map-delete teachers teacher-principal)
+    (print {message: "Teacher removed", teacher: teacher-principal})
     (ok true)
   )
 )
@@ -96,10 +103,12 @@
 ;; Allows a teacher to enroll a new student.
 (define-public (add-student (student-principal principal))
   (begin
-    (asserts! (is-some (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
-    (asserts! (not (map-get? students student-principal)) ERR-ALREADY-A-STUDENT)
-    (asserts! (not (map-get? teachers student-principal)) ERR-PRINCIPAL-IS-TEACHER)
+    (asserts! (default-to false (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
+    (asserts! (not (is-eq student-principal CONTRACT-OWNER)) ERR-INVALID-PRINCIPAL)
+    (asserts! (not (default-to false (map-get? students student-principal))) ERR-ALREADY-A-STUDENT)
+    (asserts! (not (default-to false (map-get? teachers student-principal))) ERR-PRINCIPAL-IS-TEACHER)
     (map-set students student-principal true)
+    (print {message: "Student enrolled", student: student-principal, teacher: tx-sender})
     (ok true)
   )
 )
@@ -107,8 +116,10 @@
 ;; Allows a teacher to remove a student.
 (define-public (remove-student (student-principal principal))
   (begin
-    (asserts! (is-some (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
+    (asserts! (default-to false (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
+    (asserts! (default-to false (map-get? students student-principal)) ERR-NOT-STUDENT)
     (map-delete students student-principal)
+    (print {message: "Student removed", student: student-principal, teacher: tx-sender})
     (ok true)
   )
 )
@@ -118,6 +129,7 @@
   (begin
     (asserts! (is-contract-owner) ERR-UNAUTHORIZED)
     (var-set metadata-uri new-uri)
+    (print {message: "Token URI updated", uri: new-uri})
     (ok true)
   )
 )
@@ -128,7 +140,7 @@
 ;; Allows an authorized teacher to create a new task.
 (define-public (create-task (description (string-utf8 256)))
   (begin
-    (asserts! (is-some (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
+    (asserts! (default-to false (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
     (let ((new-task-id (+ (var-get last-task-id) u1)))
       (map-set tasks new-task-id {
         description: description,
@@ -136,7 +148,7 @@
         is-active: true
       })
       (var-set last-task-id new-task-id)
-      (print { message: "New task created", task-id: new-task-id, description: description })
+      (print {message: "New task created", task-id: new-task-id, description: description, creator: tx-sender})
       (ok new-task-id)
     )
   )
@@ -146,24 +158,24 @@
 (define-public (deactivate-task (task-id uint))
   (let ((task (unwrap! (map-get? tasks task-id) ERR-TASK-NOT-FOUND)))
     (asserts! (is-eq (get creator task) tx-sender) ERR-UNAUTHORIZED)
-    (map-set tasks task-id (merge task { is-active: false }))
+    (asserts! (get is-active task) ERR-TASK-INACTIVE)
+    (map-set tasks task-id (merge task {is-active: false}))
+    (print {message: "Task deactivated", task-id: task-id})
     (ok true)
   )
 )
 
 ;; Allows a teacher to verify that a student has completed a task, which mints the reward NFT.
 (define-public (verify-task-completion (student principal) (task-id uint))
-  (begin
-    (asserts! (is-some (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
-    (asserts! (is-some (map-get? students student)) ERR-NOT-STUDENT)
-    (asserts! (is-some (map-get? tasks task-id)) ERR-TASK-NOT-FOUND)
+  (let (
+    (task-details (unwrap! (map-get? tasks task-id) ERR-TASK-NOT-FOUND))
+  )
+    (asserts! (default-to false (map-get? teachers tx-sender)) ERR-NOT-TEACHER)
+    (asserts! (default-to false (map-get? students student)) ERR-NOT-STUDENT)
+    (asserts! (get is-active task-details) ERR-TASK-INACTIVE)
     (asserts! (is-none (map-get? student-task-completions {student: student, task-id: task-id})) ERR-TASK-ALREADY-COMPLETED)
-
-    (let ((task-details (unwrap! (map-get? tasks task-id) ERR-TASK-NOT-FOUND)))
-        (asserts! (get is-active task-details) (err u500)) ;; Should not happen if task exists
-        (try! (mint-achievement student task-id))
-        (ok true)
-    )
+    (try! (mint-achievement student task-id))
+    (ok true)
   )
 )
 
@@ -177,17 +189,27 @@
 
 ;; Checks if a principal is a registered teacher.
 (define-read-only (is-teacher (who principal))
-  (is-some (map-get? teachers who))
+  (default-to false (map-get? teachers who))
 )
 
 ;; Checks if a principal is a registered student.
 (define-read-only (is-student (who principal))
-  (is-some (map-get? students who))
+  (default-to false (map-get? students who))
 )
 
 ;; Gets the achievement NFT ID for a completed task by a student.
 (define-read-only (get-student-achievement (student principal) (task-id uint))
   (map-get? student-task-completions {student: student, task-id: task-id})
+)
+
+;; Gets the total number of tasks created.
+(define-read-only (get-total-tasks)
+  (ok (var-get last-task-id))
+)
+
+;; Gets the total number of NFTs minted.
+(define-read-only (get-total-nfts)
+  (ok (var-get last-nft-id))
 )
 
 
@@ -211,7 +233,5 @@
 ;; This is a non-transferable NFT to represent personal achievements.
 ;; The transfer function will always fail.
 (define-public (transfer (token-id uint) (sender principal) (recipient principal))
-  (begin
-    (err u501) ;; Not implemented: Achievements are non-transferable.
-  )
+  ERR-NON-TRANSFERABLE
 )
